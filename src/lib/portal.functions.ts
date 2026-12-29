@@ -1344,6 +1344,14 @@ export const updateClientRecord = createServerFn({ method: "POST" })
         .update({ full_name: rest.name, nif: rest.nif, ...(rest.email ? { email: rest.email } : {}) })
         .eq("id", uid);
       if (pe) console.error("updateClientRecord profile sync", pe);
+      const newEmail = (rest.email ?? "").trim().toLowerCase();
+      if (newEmail.includes("@")) {
+        const { data: acc } = await supabaseAdmin.auth.admin.getUserById(uid);
+        const current = (acc?.user?.email ?? "").toLowerCase();
+        if (acc?.user && current !== newEmail) {
+          await changeAccountEmail(supabaseAdmin, uid, newEmail, Boolean(acc.user.email_confirmed_at));
+        }
+      }
     }
     return { ok: true };
   });
@@ -1480,6 +1488,29 @@ export const createRecordFromAccount = createServerFn({ method: "POST" })
     return row;
   });
 
+/**
+ * Muda o email da conta de login (e do perfil) de um cliente.
+ * `confirmed` mantém a conta confirmada (cliente que já entrou) ou por confirmar (convite pendente).
+ */
+async function changeAccountEmail(
+  supabaseAdmin: any,
+  userId: string,
+  email: string,
+  confirmed: boolean,
+) {
+  const { error } = await supabaseAdmin.auth.admin.updateUserById(userId, {
+    email,
+    email_confirm: confirmed,
+  });
+  if (error) {
+    if (/already|registered|exists|duplicate/i.test(error.message ?? "")) {
+      throw new Error("Já existe outra conta com este email. Use outro email ou contacte o suporte.");
+    }
+    throw new Error("Não foi possível atualizar o email da conta do cliente.");
+  }
+  await supabaseAdmin.from("profiles").update({ email }).eq("id", userId);
+}
+
 /** Intervalo mínimo (em segundos) entre emails de autenticação para o mesmo utilizador. */
 const INVITE_COOLDOWN_SECONDS = 60;
 
@@ -1517,8 +1548,13 @@ async function sendAccessInvite(
     if (ge || !existing?.user) throw new Error("Não foi possível verificar a conta do cliente.");
     const u = existing.user;
     if (u.email_confirmed_at) return { email: rec.email, invited: false, resent: false };
-    const target = (u.email ?? rec.email ?? "").trim();
-    if (!target.includes("@")) throw new Error("A conta do cliente não tem um email válido.");
+    // O email da ficha é o que conta: se foi corrigido depois do primeiro convite,
+    // a conta de login passa a usar o email novo antes de reenviar.
+    const target = (rec.email ?? u.email ?? "").trim().toLowerCase();
+    if (!target.includes("@")) throw new Error("A ficha do cliente não tem um email válido.");
+    if ((u.email ?? "").toLowerCase() !== target) {
+      await changeAccountEmail(supabaseAdmin, rec.user_id, target, false);
+    }
     const lastSent = u.invited_at ?? u.confirmation_sent_at ?? null;
     if (lastSent) {
       const wait = INVITE_COOLDOWN_SECONDS - Math.floor((Date.now() - new Date(lastSent).getTime()) / 1000);
